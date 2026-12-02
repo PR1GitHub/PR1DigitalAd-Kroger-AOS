@@ -11,7 +11,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.forEachGesture
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -642,51 +642,52 @@ private fun DrawHotMaps(
                     // single offer on the page.
                     .onFocusChanged { isFocused = it.isFocused }
                     .focusable()
-                    .pointerInput(Unit) {
-                        forEachGesture {
-                            awaitPointerEventScope {
-                                val down = awaitFirstDown(requireUnconsumed = false) // Detect initial touch
-                                val touchSlop = viewConfiguration.touchSlop // System-defined threshold
-                                val velocityTracker = VelocityTracker() // Track movement speed
-                                var isScrolling = false
-                                var isFling = false
+                    .pointerInput(mapArea) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false) // Detect initial touch
+                            val touchSlop = viewConfiguration.touchSlop // System-defined threshold
+                            var isMultiTouch = false
+                            var isMovedPastSlop = false
+                            val startPosition = down.position
+                            val downId = down.id
 
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val change = event.changes.firstOrNull() ?: continue
+                            do {
+                                val event = awaitPointerEvent()
 
-                                    velocityTracker.addPosition(change.uptimeMillis, change.position) // Track movement
+                                // If more than 1 pointer is currently pressed down, classify as multi-touch (pinch/zoom)
+                                if (event.changes.count { it.pressed } > 1) {
+                                    isMultiTouch = true
+                                }
 
-                                    if (change.positionChange().getDistance() > touchSlop) {
-                                        isScrolling = true // Mark as scrolling if movement exceeds threshold
+                                val change = event.changes.firstOrNull { it.id == downId }
+                                    ?: event.changes.firstOrNull()
+
+                                if (change != null) {
+                                    val totalDisplacement = (change.position - startPosition).getDistance()
+                                    if (totalDisplacement > touchSlop) {
+                                        isMovedPastSlop = true
                                     }
-
-                                    if (change.pressed.not()) { // Finger lifted
-                                        val velocity = velocityTracker.calculateVelocity()
-                                        isFling = velocity.x.absoluteValue > 1000 || velocity.y.absoluteValue > 1000
-                                        break
-                                    }
                                 }
+                            } while (event.changes.any { it.pressed })
 
-                                if (isFling) {
-                                    Log.d("DrawHotMaps", "Fling detected! Ignoring tap")
-                                    return@awaitPointerEventScope
-                                }
-
-                                if (isScrolling) {
-                                    Log.d("DrawHotMaps", "Scrolling detected, ignoring tap")
-                                    return@awaitPointerEventScope
-                                }
-
-                                if (hotMapViewModel.isZooming) { // ✅ Check if zooming before triggering tap
-                                    Log.d("DrawHotMaps", "Zoom detected, ignoring tap")
-                                    return@awaitPointerEventScope
-                                }
-
-                                // **Valid tap detected**
-                                Log.d("DrawHotMaps", "Tap detected on HotMap, triggering click")
-                                onMapAreaClick(mapArea)
+                            if (isMultiTouch) {
+                                Log.d("DrawHotMaps", "Multi-touch detected during gesture; ignoring tap")
+                                return@awaitEachGesture
                             }
+
+                            if (isMovedPastSlop) {
+                                Log.d("DrawHotMaps", "Movement past touch slop detected; ignoring tap")
+                                return@awaitEachGesture
+                            }
+
+                            if (hotMapViewModel.isZooming) {
+                                Log.d("DrawHotMaps", "Zoom active; ignoring tap")
+                                return@awaitEachGesture
+                            }
+
+                            // **Valid tap detected**
+                            Log.d("DrawHotMaps", "Valid tap detected on HotMap, triggering click")
+                            onMapAreaClick(mapArea)
                         }
                     }
 

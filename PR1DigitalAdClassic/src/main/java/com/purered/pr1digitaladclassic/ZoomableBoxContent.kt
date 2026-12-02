@@ -272,23 +272,14 @@ fun ZoomableBoxContent(
     zoomState: ZoomableState = rememberZoomableState()
 ) {
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
-    var isTapDetected by remember { mutableStateOf(false) }
 
     val hotMapViewModel: HotMapViewModel = viewModel()
-    val coroutineScope = rememberCoroutineScope()
     var isTouching by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .clipToBounds()
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onTap = {
-                        isTapDetected = true
-                    }
-                )
-            }
             .pointerInput(Unit) {
                 // detectTransformGestures consumed EVERY drag past touch slop, including
                 // single-finger vertical drags at 1x zoom - so a host screen embedding
@@ -307,6 +298,14 @@ fun ZoomableBoxContent(
                         val event = awaitPointerEvent()
                         val pointersDown = event.changes.count { it.pressed }
                         val engaged = pointersDown > 1 || zoomState.scale > MinZoom
+
+                        if (pointersDown > 1) {
+                            if (!isTouching) {
+                                isTouching = true
+                                hotMapViewModel.onZoomStart()
+                                Log.d("ZoomTracker", "Multi-touch gesture started")
+                            }
+                        }
 
                         if (engaged) {
                             val zoomChange = event.calculateZoom()
@@ -362,11 +361,7 @@ fun ZoomableBoxContent(
                             isTouching
                         ) {
                             isTouching = false
-
-                            coroutineScope.launch {
-                                delay(300.milliseconds)
-                                hotMapViewModel.onZoomEnd()
-                            }
+                            hotMapViewModel.onZoomEnd()
                         }
                     }
                 }

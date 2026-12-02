@@ -549,10 +549,10 @@ private val IndicatorDotSize = 8.dp
 // original 8.dp gap left 16.dp targets, under it. The band stays visually tight at this
 // pitch - 48.dp slots met Android's larger guideline but spread the dots far wider than
 // the client's design allows.
-private val IndicatorDotSpacing = 16.dp
+private val IndicatorDotSpacing = 40.dp
 // Each dot's tap target: as wide as the pitch, and tall enough to be comfortable. The row
 // reserves IndicatorRowHeight below the pager, so height-bounded hosts still fit a page.
-private val IndicatorTouchHeight = 44.dp
+private val IndicatorTouchHeight = 48.dp
 internal val IndicatorRowHeight = IndicatorTouchHeight + 24.dp
 
 @Composable

@@ -160,8 +160,8 @@ fun OneAd(
     onAdErrorTrigger: (AdErrorPayload) -> Unit = {}
 ) {
 
-    var adId = "649956ed-3ed4-4d68-b388-aa864a7668e8"
-    var locId = "01800364"
+    var adId = "8fff1a9e-219d-4bee-b6ff-9e9a4c5a231a"// "649956ed-3ed4-4d68-b388-aa864a7668e8"
+    var locId = "70100005" //"01800364"
 
     var stagingKey = "pgH7QzFHJx4w46fI~5Uzi4RvtTwlEXp2"
     var prodKey = "bqwwosbzrzcvffztxzyczieljzsahmkp"
