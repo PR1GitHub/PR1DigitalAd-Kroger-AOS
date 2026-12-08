@@ -2,20 +2,19 @@ package com.purered.pr1digitaladclassic
 
 import android.util.Log
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,14 +31,17 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -52,10 +54,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.semantics.CollectionInfo
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.collectionInfo
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
@@ -63,12 +67,16 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.roundToInt
 
 // Set from the Gradle publication version, so it always matches the released artifact.
 val DigitalAdLibVersion: String = BuildConfig.LIB_VERSION
@@ -541,9 +549,11 @@ internal fun VerticalDigitalAdView(
 }
 
 /*-- PAGE INDICATORS --*/
-// Only this many dots are ever on screen. Pages are grouped into blocks of this size: the
-// active dot walks across the block, and reaching the end swaps the band to the next block.
-// Dots on a side that still has pages beyond the block shrink towards the edge.
+// Only this many dots are ever on screen. They are a window onto the pages: the active dot
+// walks across it, and a dot on an end that still has pages beyond it is drawn small. That
+// small dot is the way to the next set - landing on it slides the strip along, with the
+// dot itself carried over as the first (or last) dot of the new set. The rules live in
+// PagerIndicatorWindow.
 private const val MaxVisibleIndicatorDots = 10
 private val IndicatorDotSize = 8.dp
 // Dot + gap is the distance between tap targets. 24.dp is the WCAG 2.5.8 minimum; the
@@ -555,6 +565,7 @@ private val IndicatorDotSpacing = 40.dp
 // reserves IndicatorRowHeight below the pager, so height-bounded hosts still fit a page.
 private val IndicatorTouchHeight = 48.dp
 internal val IndicatorRowHeight = IndicatorTouchHeight + 24.dp
+private const val IndicatorSlideMillis = 300
 
 @Composable
 internal fun PagerIndicators(
@@ -578,15 +589,51 @@ internal fun PagerIndicators(
         if (constraints.hasBoundedWidth) (maxWidth / slotWidth).toInt().coerceAtLeast(1)
         else maxVisibleDots
     val visibleCount = minOf(pageCount, maxVisibleDots.coerceAtLeast(1), fitCount)
-    // The band is the block of pages the current page falls in. The trailing block is
-    // pulled back so it stays full width instead of rendering a stub of a few dots.
-    val windowStart = (currentPage / visibleCount * visibleCount)
-        .coerceIn(0, pageCount - visibleCount)
-    val windowEnd = windowStart + visibleCount - 1
-    val hasMoreBefore = windowStart > 0
-    val hasMoreAfter = windowEnd < pageCount - 1
+
+    // Which pages the strip shows. A different number of dots (rotation, a resized host)
+    // starts a fresh window around the current page.
+    val window = remember(pageCount, visibleCount) {
+        PagerIndicatorWindow(pageCount, visibleCount, currentPage)
+    }
+    // Here rather than in an effect: the strip and the page it follows then change in the
+    // same frame, so the live region below speaks once for the two of them.
+    window.onPageChanged(currentPage)
 
     val slotPx = with(LocalDensity.current) { slotWidth.toPx() }
+
+    // The slide between sets. Dots are positioned from this value at layout time, so a
+    // slide recomposes nothing but the dots that come into and go out of view.
+    val animatedStart = animateFloatAsState(
+        targetValue = window.start.toFloat(),
+        animationSpec = tween(IndicatorSlideMillis),
+        label = "page indicator window"
+    )
+    // Mid-slide, dots of both sets are in view.
+    val firstDrawn by remember(animatedStart) {
+        derivedStateOf { floor(animatedStart.value).toInt() }
+    }
+    val lastDrawn by remember(animatedStart, visibleCount) {
+        derivedStateOf { ceil(animatedStart.value).toInt() + visibleCount - 1 }
+    }
+
+    // A dot goes to its page; when that is the small end dot, the strip follows the pager
+    // there. The current page's own dot has nowhere to go, but sitting on a small end slot
+    // it still brings in the pages beyond it.
+    val onDotActivated by rememberUpdatedState<(Int) -> Unit> { index ->
+        when {
+            index != currentPage -> onPageSelected(index)
+            window.opensNext(index) -> window.showNext()
+            window.opensPrevious(index) -> window.showPrevious()
+            else -> Unit
+        }
+    }
+    // Touch only. While the strip slides the dots are moving under the finger, so the
+    // second tap of a quick double-tap would land on whichever dot was passing - or on
+    // the dot just tapped, now current and on an end slot, and send the strip straight
+    // back. Accessibility actions name their dot, so they need no such guard.
+    val onDotTapped by rememberUpdatedState<(Int) -> Unit> { index ->
+        if (animatedStart.value == window.start.toFloat()) onDotActivated(index)
+    }
 
     // Accessibility services grow any target smaller than the view configuration's
     // minimum (48.dp) and then clip it against its neighbour. With dots this close that
@@ -602,40 +649,46 @@ internal fun PagerIndicators(
     }
 
     CompositionLocalProvider(LocalViewConfiguration provides dotViewConfiguration) {
-    Row(
-        // The row itself carries the live page status. Screen readers announce it on every
-        // page change - swiping the pager used to be completely silent - and a user landing
-        // here hears where they are before stepping through the dots.
+    Box(
         modifier = Modifier
+            .width(slotWidth * visibleCount)
+            .height(IndicatorTouchHeight)
+            // Dots sliding in and out are cut off at the ends of the strip.
+            .clipToBounds()
+            // The strip itself carries the live page status. Screen readers announce it on
+            // every page change - swiping the pager used to be completely silent - and a
+            // user landing here hears where they are before stepping through the dots.
             .semantics {
                 liveRegion = LiveRegionMode.Polite
-                contentDescription = "Page ${currentPage + 1} of $pageCount"
-            }
-            // Taps are handled here, for the whole strip, rather than per dot. A pointer
-            // input modifier on a dot gets its touch bounds grown to the 48.dp minimum;
-            // neighbouring dots then overlap and each dot's REPORTED bounds slide half a
-            // slot sideways, which is why the screen reader's focus rectangle sat between
-            // two dots. Without pointer input of their own, the dots report exactly the
-            // bounds they are drawn at.
-            .pointerInput(windowStart, visibleCount, slotPx) {
-                detectTapGestures { tap ->
-                    val slot = (tap.x / slotPx).toInt().coerceIn(0, visibleCount - 1)
-                    onPageSelected(windowStart + slot)
+                // The range is added only when the strip has just moved: that is when it
+                // is news, and it is the only feedback when the strip moves without the
+                // page changing.
+                contentDescription = if (window.movedLast) {
+                    "Page ${currentPage + 1} of $pageCount, " +
+                        "showing pages ${window.start + 1} to ${window.end + 1}"
+                } else {
+                    "Page ${currentPage + 1} of $pageCount"
                 }
-            },
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically
+            }
     ) {
-        for (index in windowStart..windowEnd) {
-            // How close this dot is to an edge that still has pages beyond it.
+        for (index in firstDrawn.coerceAtLeast(0)..lastDrawn.coerceAtMost(pageCount - 1)) {
+            // Keyed by page, so a dot that stays in view across a slide is the same node
+            // before and after. A screen reader focused on the small end dot keeps its
+            // focus on that dot as it travels to the other end of the strip.
+            key(index) {
+            val isCurrent = index == currentPage
+            val opensNext = window.opensNext(index)
+            val opensPrevious = window.opensPrevious(index)
+            // How close this dot is to an end that still has pages beyond it. Zero is the
+            // end dot itself; less than zero is a dot on its way out during a slide.
             val edgeDistance = minOf(
-                if (hasMoreBefore) index - windowStart else Int.MAX_VALUE,
-                if (hasMoreAfter) windowEnd - index else Int.MAX_VALUE
+                if (window.hasMoreBefore) index - window.start else Int.MAX_VALUE,
+                if (window.hasMoreAfter) window.end - index else Int.MAX_VALUE
             )
             val targetScale = when {
                 // The active dot is always full size, even when it sits on a shrunk slot.
-                index == currentPage -> 1f
-                edgeDistance == 0 -> 0.5f
+                isCurrent -> 1f
+                edgeDistance <= 0 -> 0.5f
                 edgeDistance == 1 -> 0.75f
                 else -> 1f
             }
@@ -643,10 +696,14 @@ internal fun PagerIndicators(
                 targetValue = targetScale,
                 label = "page indicator scale"
             )
-            val color = if (currentPage == index) Color.DarkGray else Color.LightGray
-            val interactionSource = remember { MutableInteractionSource() }
-
-            val isCurrent = index == currentPage
+            val color = if (isCurrent) Color.DarkGray else Color.LightGray
+            val clickLabel = when {
+                opensNext && isCurrent -> "Show next pages"
+                opensNext -> "Go to page ${index + 1} and show next pages"
+                opensPrevious && isCurrent -> "Show previous pages"
+                opensPrevious -> "Go to page ${index + 1} and show previous pages"
+                else -> "Go to page ${index + 1}"
+            }
 
             // ONE node per dot: the touch target, the label, the state, the action and
             // the drawn dot itself. Any extra composable inside this Box becomes a second
@@ -656,9 +713,12 @@ internal fun PagerIndicators(
             // instead of nesting a Box keeps the node, the tap area and the pixels aligned.
             Box(
                 modifier = Modifier
+                    .offset {
+                        IntOffset(((index - animatedStart.value) * slotPx).roundToInt(), 0)
+                    }
                     // Keeps the tap target (and the pitch between dots) constant while
                     // the dot itself scales.
-                    .width(dotSize + dotSpacing)
+                    .width(slotWidth)
                     .height(IndicatorTouchHeight)
                     .semantics(mergeDescendants = true) {
                         role = Role.Tab
@@ -666,13 +726,35 @@ internal fun PagerIndicators(
                         // without it every dot read identically.
                         selected = isCurrent
                         contentDescription = "Page ${index + 1} of $pageCount"
-                        onClick(label = "Go to page ${index + 1}") {
-                            onPageSelected(index)
+                        onClick(label = clickLabel) {
+                            onDotActivated(index)
                             true
+                        }
+                        // The slide on its own, as a screen-reader action: it browses
+                        // to the next set without loading this dot's page, and it is the
+                        // only way in when this dot is the current page, because a
+                        // selected tab is not offered to accessibility services as
+                        // clickable. It sits on the end dot and nowhere else: that is the
+                        // one dot both sets share, so focus stays on it through the slide
+                        // (the strip itself is not a stop when swiping through items).
+                        if (opensNext) {
+                            customActions = listOf(
+                                CustomAccessibilityAction("Show next pages") {
+                                    window.showNext()
+                                    true
+                                }
+                            )
+                        } else if (opensPrevious) {
+                            customActions = listOf(
+                                CustomAccessibilityAction("Show previous pages") {
+                                    window.showPrevious()
+                                    true
+                                }
+                            )
                         }
                     }
                     .pointerInput(index) {
-                        detectTapGestures { onPageSelected(index) }
+                        detectTapGestures { onDotTapped(index) }
                     }
                     .drawBehind {
                         drawCircle(
@@ -682,6 +764,7 @@ internal fun PagerIndicators(
                         )
                     }
             )
+            }
         }
     }
     }
